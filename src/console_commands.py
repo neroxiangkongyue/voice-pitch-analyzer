@@ -177,7 +177,8 @@ class ConsoleController:
                 self._cmd_zoom,
             ),
             CommandSpec(
-                "pitch", (), "pitch <半音>", "设置变调半音（-12 ~ 12），同步变调输入框",
+                "pitch", (), "pitch <半音|up [步长]|down [步长]|reset>",
+                "设置变调半音（-12 ~ 12）、按步长升/降调（默认 1 st）或 reset/orig 归原调",
                 self._cmd_pitch,
             ),
             CommandSpec(
@@ -185,7 +186,16 @@ class ConsoleController:
                 self._cmd_rec,
             ),
             CommandSpec(
-                "clear-overlay", ("clean",), "clear-overlay", "清空黄色录音叠加曲线",
+                "play-take", ("ptake",), "play-take [序号]",
+                "回听叠加录音原始声音（序号 1 起；省略或 0 表示最近一次）",
+                self._cmd_play_take,
+            ),
+            CommandSpec(
+                "takes", (), "takes", "列出当前叠加录音（序号、落点、时长）",
+                self._cmd_takes,
+            ),
+            CommandSpec(
+                "clear-overlay", ("clean",), "clear-overlay", "清空黄色录音叠加曲线及回听列表",
                 self._cmd_clear_overlay,
             ),
             CommandSpec(
@@ -477,12 +487,37 @@ class ConsoleController:
         win._on_custom_zoom(factor)
 
     def _cmd_pitch(self, args: list[str]) -> str:
-        self._expect_count(args, 1, 1, "pitch <半音(-12~12)>")
-        value = self._float_arg(args[0], "变调半音")
-        if not (-12.0 <= value <= 12.0):
-            raise ConsoleCommandError(f"变调半音需在 -12 ~ 12 之间: {value}")
-        self._win._pitch_spin.setValue(value)
-        actual = float(self._win._pitch_spin.value())
+        usage = "pitch <半音|up [步长]|down [步长]|reset>"
+        self._expect_count(args, 1, 2, usage)
+        action = args[0].strip().lower()
+        if action in ("up", "down"):
+            self._expect_count(args, 1, 2, f"pitch {action} [步长]")
+            step = 1.0 if len(args) == 1 else self._float_arg(args[1], "变调步长")
+            if step <= 0.0:
+                raise ConsoleCommandError(f"变调步长必须为大于 0 的数字: {step}")
+            spin = self._win._pitch_spin
+            lo = float(spin.minimum()) if hasattr(spin, "minimum") else -12.0
+            hi = float(spin.maximum()) if hasattr(spin, "maximum") else 12.0
+            current = float(spin.value())
+            value = current + step if action == "up" else current - step
+            if not (lo <= value <= hi):
+                raise ConsoleCommandError(
+                    f"变调半音需在 {lo:g} ~ {hi:g} 之间: 当前 {current:+.1f}，目标 {value:+.1f}"
+                )
+        elif action in ("reset", "orig"):
+            self._expect_count(args, 1, 1, "pitch reset")
+            value = 0.0
+            spin = self._win._pitch_spin
+        else:
+            self._expect_count(args, 1, 1, "pitch <半音>")
+            value = self._float_arg(args[0], "变调半音")
+            spin = self._win._pitch_spin
+            lo = float(spin.minimum()) if hasattr(spin, "minimum") else -12.0
+            hi = float(spin.maximum()) if hasattr(spin, "maximum") else 12.0
+            if not (lo <= value <= hi):
+                raise ConsoleCommandError(f"变调半音需在 {lo:g} ~ {hi:g} 之间: {value}")
+        spin.setValue(value)
+        actual = float(spin.value())
         return f"变调已设为 {actual:+.1f} 半音（{self._win._pitch_ratio_label.text()}）"
 
     def _cmd_rec(self, args: list[str]) -> str:
@@ -490,6 +525,48 @@ class ConsoleController:
         self._win._on_toggle_record()
         recording = bool(getattr(self._win._recorder, "is_recording", False))
         return "录音已开始" if recording else "录音已停止 / 未处于录音状态"
+
+    def _cmd_play_take(self, args: list[str]) -> str:
+        self._expect_count(args, 0, 1, "play-take [序号]")
+        takes = list(getattr(self._win, "_takes", []))
+        count = len(takes)
+        index: int | None = None
+        if args:
+            raw = args[0].strip()
+            try:
+                if not (raw.isascii() and raw.isdigit()):
+                    raise ValueError(raw)
+                idx = int(raw)
+            except ValueError as exc:
+                raise ConsoleCommandError(
+                    f"录音序号需为非负整数（当前有 {count} 条叠加录音）: {args[0]}"
+                ) from exc
+            if idx != 0:
+                index = idx
+        if count == 0:
+            raise ConsoleCommandError(
+                "当前没有叠加录音（共 0 条），可先加载音频后用 rec 录音生成叠加录音"
+            )
+        if index is not None and not (1 <= index <= count):
+            raise ConsoleCommandError(
+                f"录音序号超出范围: {index}（当前有 {count} 条叠加录音，"
+                f"有效序号 1~{count}，0 表示最近一次）"
+            )
+        if self._win._play_take(index) is False:
+            raise ConsoleCommandError("录音回听未能启动，请检查音频设备或稍后重试")
+        take_index = count if index is None else index
+        take = takes[take_index - 1]
+        return f"已回听录音 #{take_index}（落点 {take.anchor:.2f}s，时长 {take.duration:.2f}s）"
+
+    def _cmd_takes(self, args: list[str]) -> str:
+        self._expect_count(args, 0, 0, "takes")
+        takes = list(getattr(self._win, "_takes", []))
+        if not takes:
+            return "当前没有叠加录音，可先加载音频后用 rec 录音生成黄色叠加曲线。"
+        lines = [f"当前叠加录音共 {len(takes)} 条（回听用 play-take [序号]）："]
+        for i, take in enumerate(takes, start=1):
+            lines.append(f"  [{i}] 落点 {take.anchor:.2f}s，时长 {take.duration:.2f}s")
+        return "\n".join(lines)
 
     def _cmd_clear_overlay(self, args: list[str]) -> str:
         self._expect_count(args, 0, 0, "clear-overlay")

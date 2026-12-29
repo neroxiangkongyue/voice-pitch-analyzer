@@ -44,6 +44,16 @@ class AudioDocument:
     path: str = ""
 
 
+@dataclass
+class RecordedTake:
+    """One recorded overlay take retained in memory for pitch-curve playback."""
+
+    audio: np.ndarray
+    sr: int
+    anchor: float
+    duration: float
+
+
 class _LoadWorker(QObject):
     """Loads audio and runs pitch analysis off the UI thread.
 
@@ -95,8 +105,12 @@ class MainWindow(QMainWindow):
         self._recording_counter = 0
         self._record_anchor = 0.0  # timeline offset where the next recording lands
 
+        self._takes: list[RecordedTake] = []
         self._recorder = AudioRecorder()
         self._player = AudioPlayer()
+        # Added to AudioPlayer.current_time when playing a take from index 0
+        # so the red playhead lands at the take's overlay anchor.
+        self._play_offset: float = 0.0
         self._play_timer = QTimer()
         self._play_timer.timeout.connect(self._on_play_tick)
 
@@ -277,6 +291,12 @@ class MainWindow(QMainWindow):
         self._clear_overlay_btn.clicked.connect(self._on_clear_overlays)
         toolbar.addWidget(self._clear_overlay_btn)
 
+        self._play_take_btn = QPushButton("回听录音")
+        self._play_take_btn.setFixedHeight(28)
+        self._play_take_btn.setToolTip("回听最近一次叠加录音的原始声音（控制台: play-take [序号]）")
+        self._play_take_btn.clicked.connect(lambda: self._play_take(None))
+        toolbar.addWidget(self._play_take_btn)
+
         toolbar.addSeparator()
 
         self._prev_sentence_btn = QPushButton("上一句")
@@ -380,6 +400,28 @@ class MainWindow(QMainWindow):
         self._pitch_spin.setFixedWidth(90)
         self._pitch_spin.valueChanged.connect(self._on_pitch_shift_changed)
         ctrl_layout.addWidget(self._pitch_spin)
+
+        self._pitch_down_btn = QPushButton("降调")
+        self._pitch_down_btn.setToolTip("降 1 个半音 (Down)")
+        self._pitch_down_btn.setFixedHeight(28)
+        self._pitch_down_btn.setFixedWidth(50)
+        self._pitch_down_btn.clicked.connect(lambda: self.step_pitch(-1.0))
+        ctrl_layout.addWidget(self._pitch_down_btn)
+
+        self._pitch_reset_btn = QPushButton("原调")
+        self._pitch_reset_btn.setToolTip("恢复原调 0 半音")
+        self._pitch_reset_btn.setFixedHeight(28)
+        self._pitch_reset_btn.setFixedWidth(50)
+        self._pitch_reset_btn.clicked.connect(self.reset_pitch)
+        ctrl_layout.addWidget(self._pitch_reset_btn)
+
+        self._pitch_up_btn = QPushButton("升调")
+        self._pitch_up_btn.setToolTip("升 1 个半音 (Up)")
+        self._pitch_up_btn.setFixedHeight(28)
+        self._pitch_up_btn.setFixedWidth(50)
+        self._pitch_up_btn.clicked.connect(lambda: self.step_pitch(1.0))
+        ctrl_layout.addWidget(self._pitch_up_btn)
+
         self._pitch_ratio_label = QLabel(self._ratio_text(self._pitch_shift_semitones))
         self._pitch_ratio_label.setFixedWidth(64)
         ctrl_layout.addWidget(self._pitch_ratio_label)
@@ -402,6 +444,10 @@ class MainWindow(QMainWindow):
         self._bind_shortcut(Qt.Key_Left, lambda: self._pv.nudge_selection(-0.01))
         self._bind_shortcut(Qt.Key_Right, lambda: self._pv.nudge_selection(0.01))
         self._bind_shortcut(Qt.Key_L, lambda: self._toggle_loop())
+        # Console input shields Up/Down via ShortcutOverride + history handler;
+        # the _bind_shortcut focus guard adds a second layer of protection.
+        self._bind_shortcut(Qt.Key_Up, lambda: self.step_pitch(1.0))
+        self._bind_shortcut(Qt.Key_Down, lambda: self.step_pitch(-1.0))
         # F11 / Ctrl+J stay active in the console so fullscreen and panel can be escaped.
         self._bind_shortcut(Qt.Key_F11, self.toggle_fullscreen, allow_in_console=True)
         self._bind_shortcut("Ctrl+J", self.toggle_console, allow_in_console=True)
@@ -566,6 +612,7 @@ class MainWindow(QMainWindow):
         self._stop_playback()
         self._doc = doc
         # set_data clears overlays — switching files drops previous takes.
+        self._takes.clear()
         self._pv.set_data(doc.times, doc.f0, doc.confidence, doc.fmin, doc.fmax)
         self._pv.set_title(doc.title)
         # Default to a readable partial window; full clip is still one zoom-out away.
@@ -618,14 +665,23 @@ class MainWindow(QMainWindow):
                 QMessageBox.critical(self, "分析失败", str(e))
                 return
 
-            # With a base clip loaded: draw the take as a yellow overlay at the marker.
+            # With a base clip loaded: draw the take as a yellow overlay at the marker
+            # and retain the audio so it can be replayed from index 0 for comparison.
             if self._doc is not None:
-                times = np.asarray(times, dtype=float) + self._record_anchor
-                self._pv.add_overlay(times, f0, confidence)
-                self._recording_counter += 1
+                anchor = float(self._record_anchor)
+                duration = float(len(audio) / sr)
+                times_shifted = np.asarray(times, dtype=float) + anchor
+                if len(times_shifted) == 0:
+                    self.statusBar().showMessage("录音分析结果为空，未添加叠加")
+                    return
+                self._pv.add_overlay(times_shifted, f0, confidence)
+                self._takes.append(RecordedTake(
+                    audio=audio, sr=int(sr), anchor=anchor, duration=duration,
+                ))
                 self.statusBar().showMessage(
-                    f"录音已叠加 (黄) @ {self._record_anchor:.2f}s，时长 {len(audio) / sr:.2f}s"
-                    f" | 叠加 #{self._recording_counter}"
+                    f"录音已叠加 (黄) @ {anchor:.2f}s，时长 {duration:.2f}s"
+                    f" | 叠加 #{len(self._takes)}"
+                    "（可点「回听录音」或输入 play-take 试听）"
                 )
                 return
 
@@ -641,12 +697,53 @@ class MainWindow(QMainWindow):
     @Slot()
     def _on_clear_overlays(self):
         n = self._pv.overlay_count() if hasattr(self, "_pv") else 0
+        self._takes.clear()
         if n <= 0:
             self.statusBar().showMessage("没有可清除的录音曲线")
             return
         self._pv.clear_overlays()
         self._recording_counter = 0
         self.statusBar().showMessage(f"已清空 {n} 条录音曲线")
+
+    def _play_take(self, index: int | None = None) -> bool:
+        """Replay an overlay take's original (unshifted) audio; index is 1-based.
+
+        index=None replays the most recent take. The yellow curve is drawn at
+        anchor..anchor+duration on the document timeline, while AudioPlayer
+        reports positions relative to its own start=0 buffer, so _play_offset
+        aligns the red playhead with the overlay. Returns True when started.
+        """
+        count = len(self._takes)
+        if count == 0:
+            self.statusBar().showMessage("当前没有叠加录音可回听（请先录音叠加）")
+            return False
+        take_index = count if index is None else index
+        if not isinstance(take_index, int) or not (1 <= take_index <= count):
+            self.statusBar().showMessage(
+                f"录音序号超出范围: {index}（当前共 {count} 条叠加录音，序号 1~{count}）"
+            )
+            return False
+        take = self._takes[take_index - 1]
+        try:
+            self._play_offset = take.anchor
+            started = self._player.play(
+                take.audio, take.sr,
+                start=0.0, end=None, loop=self._loop_enabled,
+            )
+        except Exception as e:
+            self._reset_play_ui()
+            QMessageBox.critical(self, "播放失败", f"无法回听录音:\n{e}")
+            return False
+        if not started:
+            self._reset_play_ui()
+            self.statusBar().showMessage("录音回听未能启动（音频为空或音频设备不可用）")
+            return False
+        self._play_timer.start(30)
+        self._play_btn.setText("停止")
+        self.statusBar().showMessage(
+            f"正在回听录音 #{take_index}（落点 {take.anchor:.2f}s，时长 {take.duration:.2f}s，原始音调）"
+        )
+        return True
 
     @Slot()
     def _step_sentence(self, delta: int) -> bool:
@@ -679,6 +776,17 @@ class MainWindow(QMainWindow):
     @staticmethod
     def _ratio_text(semitones: float) -> str:
         return f"×{semitone_ratio(semitones):.3f}"
+
+    def step_pitch(self, delta_st: float) -> None:
+        """Adjust pitch shift relative to the current spinbox value, clamped to its range."""
+        lo = float(self._pitch_spin.minimum())
+        hi = float(self._pitch_spin.maximum())
+        target = max(lo, min(hi, float(self._pitch_spin.value()) + float(delta_st)))
+        self._pitch_spin.setValue(target)
+
+    def reset_pitch(self) -> None:
+        """Reset pitch shift to original key (0 semitones)."""
+        self._pitch_spin.setValue(0.0)
 
     def _on_pitch_shift_changed(self, value: float):
         self._pitch_shift_semitones = float(value)
@@ -716,6 +824,7 @@ class MainWindow(QMainWindow):
         """Play [start, end); end<=0/None plays to end. Return True if playback started."""
         if self._doc is None:
             return False
+        self._play_offset = 0.0
         try:
             audio, sr = self._playback_audio()
             started = self._player.play(
@@ -742,6 +851,7 @@ class MainWindow(QMainWindow):
 
     def _reset_play_ui(self):
         self._play_timer.stop()
+        self._play_offset = 0.0
         self._play_btn.setText("播放")
         self._pv.set_playhead(-1)
         self._playback_pos.setText("0.000s")
@@ -750,7 +860,7 @@ class MainWindow(QMainWindow):
     def _on_play_tick(self):
         # UI-thread poll: refresh the playhead; reset UI once playback ends.
         if self._player.is_playing:
-            t = self._player.current_time
+            t = self._player.current_time + self._play_offset
             self._pv.set_playhead(t)
             # Follow the playhead so it never leaves the visible window.
             self._pv.ensure_visible(t)

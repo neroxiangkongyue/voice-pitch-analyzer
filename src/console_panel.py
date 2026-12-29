@@ -27,7 +27,8 @@ class ConsolePanel(QWidget):
 
     上方为等宽字体只读日志（`QTextBrowser`），下方为命令输入行（`QLineEdit`）。
     支持 Up/Down 历史命令、Tab 命令名补全，并拦截输入框的快捷键抢占事件，
-    使 Space / Left / Right / L / Escape 只作用于文本输入而非主窗口快捷键。
+    使 Space / Left / Right / L / Escape 只作用于文本输入、Up/Down 只翻历史，
+    均不触发主窗口快捷键（如 Space 播放、Up/Down 升降调）。
     """
 
     command_executed = Signal(str, bool)  # (command_line, ok)

@@ -4,7 +4,7 @@ import os
 import numpy as np
 import librosa
 
-# Pitch analysis does not need the full sample rate: human F0 is 50-500 Hz,
+# Pitch analysis does not need the full sample rate: human F0 is 50-1000 Hz,
 # so 16 kHz is plenty. Downsampling here makes pyin ~15x faster with no
 # practical accuracy loss. Playback still uses the original audio data.
 ANALYSIS_SR = 16000
@@ -20,7 +20,7 @@ def extract_pitch(
     frame_length: int = ANALYSIS_FRAME,
     hop_length: int | None = None,
     fmin: float = 50.0,
-    fmax: float = 500.0,
+    fmax: float = 1000.0,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     if sr > ANALYSIS_SR:
         # Explicit soxr_hq: librosa's default res_type takes ~1s per few
@@ -66,12 +66,18 @@ def detect_frequency_range(f0: np.ndarray, _audio_length: float) -> tuple[float,
     return max(50.0, low - margin), min(2000.0, high + margin)
 
 
-def _cache_file_for(filepath: str, sr: int) -> str:
-    """Cache file path keyed on path + mtime + size + analysis parameters."""
+def _cache_file_for(
+    filepath: str,
+    sr: int,
+    fmin: float = 50.0,
+    fmax: float = 1000.0,
+) -> str:
+    """Cache file path keyed on path + mtime + size + fmin/fmax analysis parameters."""
     st = os.stat(filepath)
     key = (
         f"{os.path.abspath(filepath).lower()}|{st.st_mtime_ns}|{st.st_size}"
-        f"|{sr}|sr{ANALYSIS_SR}|hop{ANALYSIS_HOP}|frame{ANALYSIS_FRAME}|v2"
+        f"|{sr}|sr{ANALYSIS_SR}|hop{ANALYSIS_HOP}|frame{ANALYSIS_FRAME}"
+        f"|fmin{float(fmin)}|fmax{float(fmax)}|v3"
     )
     digest = hashlib.sha1(key.encode("utf-8")).hexdigest()[:20]
     base = os.environ.get("LOCALAPPDATA") or os.path.expanduser("~")
@@ -80,15 +86,20 @@ def _cache_file_for(filepath: str, sr: int) -> str:
 
 
 def extract_pitch_cached(
-    filepath: str, audio: np.ndarray, sr: int
+    filepath: str,
+    audio: np.ndarray,
+    sr: int,
+    fmin: float = 50.0,
+    fmax: float = 1000.0,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """extract_pitch with a per-file disk cache keyed on path+mtime+size.
+    """extract_pitch with a per-file disk cache keyed on path+mtime+size+fmin/fmax.
 
-    Re-opening the same file (even after restarting the app) skips the pyin
-    computation entirely. Cache write failures are silently ignored.
+    Re-opening the same file with the same pitch search bounds (even after
+    restarting the app) skips the pyin computation entirely. Cache write
+    failures are silently ignored.
     """
     try:
-        cache_file = _cache_file_for(filepath, sr)
+        cache_file = _cache_file_for(filepath, sr, fmin, fmax)
     except OSError:
         cache_file = None
 
@@ -99,7 +110,7 @@ def extract_pitch_cached(
         except Exception:
             pass  # Corrupt cache: fall through to full analysis.
 
-    times, f0, confidence = extract_pitch(audio, sr)
+    times, f0, confidence = extract_pitch(audio, sr, fmin=fmin, fmax=fmax)
 
     if cache_file:
         try:

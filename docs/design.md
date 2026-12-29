@@ -87,9 +87,10 @@
 ### 4.3 基频算法:`librosa.pyin`(`pitch_detector.py`)
 
 - 选择 pYIN:概率化的 YIN,对单声道人声基频估计准确且自带**逐帧发声置信度**,可直接用于区分发声/未发声帧,无需额外的 VAD。
-- 参数:`fmin=50 Hz`、`fmax=500 Hz`(覆盖绝大多数人声基频)、`frame_length=2048`、`hop_length=frame_length//4=512`(约 32 ms 帧移 @16 kHz)。
+- 参数:默认 `fmin=50 Hz`、`fmax=1000 Hz`(50–1000 Hz 覆盖含女声/假声在内的人声基频,避免 494 Hz 以上高音被截断)、`frame_length=1024`(`ANALYSIS_FRAME`,约 64 ms 窗口)、`hop_length=None` 时取 `ANALYSIS_HOP=256`(约 16 ms 帧移 @16 kHz)。
 - 输出 `f0` 中 `NaN` 表示该帧未检出音高;`voiced_confidence` 为 0–1 置信度。
-- 显示范围估计 `detect_frequency_range`:取有效 F0 的 5%/95% 分位数,加 10% 边距,夹取在 [50, 2000] Hz,避免离群值撑爆纵轴;无有效数据时回退 (50, 500)。
+- 显示范围估计 `detect_frequency_range`:取有效 F0 的 5%/95% 分位数,加 10% 边距,夹取在 [50, 2000] Hz,避免离群值撑爆纵轴;无有效数据时回退 (50, 500)(显示兜底,不影响 pYIN 搜索范围)。
+- 磁盘缓存 `extract_pitch_cached(filepath, audio, sr, fmin=50.0, fmax=1000.0)` 透传搜索范围给 `extract_pitch`;缓存文件路径 `_cache_file_for` 的 key 纳入 `sr`、分析帧参数与实际 `fmin`/`fmax`,版本串为 `v3`(旧 v2/500 Hz 上限缓存不会误命中)。
 
 ### 4.4 渲染:Qt Graphics View 自绘(`pitch_view.py`)
 
@@ -110,11 +111,21 @@
 
 UI 侧由 `MainWindow._on_play_tick`(30 ms `QTimer`)轮询 `is_playing` / `current_time`,在 **UI 线程内**更新播放头与位置标签,并在检测到播放结束(含自然播完)后复位按钮。PortAudio 回调线程与等待线程都不触碰任何 Qt 对象,规避跨线程 UI 调用。
 
+播放头时间统一计算为 `t = self._player.current_time + self._play_offset`:
+- 普通文档播放 `_start_playback(start, end)` 传 `start` 给 `AudioPlayer.play`,其 `current_time` 已是绝对时间,因此 `_play_offset = 0.0`;
+- 回听录音 `_play_take` 从 `start=0.0` 播整个录音 buffer,设 `_play_offset = take.anchor`,使播放头落在黄线所在的 `anchor ~ anchor+duration` 区间;
+- `_reset_play_ui()` 始终把 `_play_offset` 归零,避免下次普通播放残留偏移。
+
 > v0.1.0 的实现调用的是并不存在的 `sd.Player` API(点击播放必然抛 `AttributeError`,播放从未真正工作),且在 UI 线程内同步轮询阻塞事件循环;v0.2.0 一并修正。
 
-### 4.7 录音模型
+### 4.7 录音模型与叠加回听(`RecordedTake`)
 
 `AudioRecorder` 用 sounddevice `InputStream`(16 kHz、单声道、blocksize 4096)回调采集,回调内仅做 `copy()` 入 list(音频线程内不做重活);`stop()` 时拼接并混为单声道 `float32` 返回。
+
+- **无激活文档**:分析后作为独立 `AudioDocument`(`[录音 n]` 标题,计数用 `_recording_counter`)加入 `_docs` 并激活;不进入 `_takes`。
+- **有激活文档**:分析(`extract_pitch(audio, sr)` 默认 50–1000 Hz)后将 `times + anchor` 传给 `PitchView.add_overlay` 画黄线,并把原始 `audio`、`sr`、落点 `anchor` 和时长 `duration` 封装为 `RecordedTake` 追加到 `MainWindow._takes`。`_takes` 与 `PitchView` 的 overlay 严格一一对应(`len(_takes) == pv.overlay_count()`),叠加编号直接取 `len(self._takes)`(从 1 连续,不受独立文档计数器影响)。
+- **不变量同步**:`PitchView.set_data()` 会清空 overlays,故 `_activate_document` 同步 `self._takes.clear()`;`_on_clear_overlays` 也无条件清空 `self._takes`。
+- **回听播放**:`_play_take(index=None)`(`index` 从 1 计,`None` 表示最近一次,越界/无录音返回 False 并写状态栏)直接调用 `self._player.play(take.audio, take.sr, start=0.0, end=None, loop=self._loop_enabled)`——回听的是原始未变调音频,不调用 `_playback_audio()` 的重合成变调;成功时复用 `_play_timer` 与 `_play_btn`「停止」状态,异常或返回 False 时 `_reset_play_ui()` 并按异常类型弹窗/状态栏提示。`PitchView.add_overlay` 会把超出底稿末尾的时间轴长度扩展到 overlay 末尾,并在重绘时把 overlay 的发声段纳入纵轴自适应范围。
 
 ### 4.8 会话内多文档模型(B-3)
 
@@ -133,10 +144,10 @@ UI 侧由 `MainWindow._on_play_tick`(30 ms `QTimer`)轮询 `is_playing` / `curre
 
 ### 4.10 快捷键焦点隔离(双层防护)
 
-主窗口的全局快捷键(`Space` 播放切换、`Left/Right` 选区微调、`L` 循环、`Escape` 清选区)若直接注册为默认上下文 `QShortcut`,在控制台输入框聚焦时可能抢占按键或误触发槽函数。本设计采用**两层防护**:
+主窗口的全局快捷键(`Space` 播放切换、`Left/Right` 选区微调、`L` 循环、`Escape` 清选区、`Up`/`Down` 升降调 ±1 st)若直接注册为默认上下文 `QShortcut`,在控制台输入框聚焦时可能抢占按键或误触发槽函数。本设计采用**两层防护**:
 
 1. **槽函数焦点守卫**:`_setup_shortcuts` 把所有快捷键存入 `self._shortcuts` 并通过 `_bind_shortcut` 包装回调;非 `allow_in_console` 的快捷键在触发时先检查 `_console_has_focus()`(`QApplication.focusWidget()` 是否为 `input_edit` 或其祖先属于 `_console_panel`),若是则直接返回不执行。该层保证即使按键事件绕过 Qt 的 `ShortcutOverride` 过滤(如测试框架直接发送 `KeyPress`),也绝不会产生副作用。
-2. **输入框 `ShortcutOverride` 放行**:`ConsolePanel.eventFilter` 对输入框收到的 `QEvent.ShortcutOverride` 中属于 `Space / Left / Right / L / Escape / Up / Down` 的按键调用 `event.accept()` 并返回 `True`,使 Qt 不再走全局快捷键派发,而是把普通 `KeyPress` 交给 `QLineEdit`——因此方向键能正常移动光标、空格与 `L` 能正常输入文本,`Escape` 也不会清除选区。
+2. **输入框 `ShortcutOverride` 放行与事件拦截**:`ConsolePanel.eventFilter` 对输入框收到的 `QEvent.ShortcutOverride` 中属于 `Space / Left / Right / L / Escape / Up / Down` 的按键调用 `event.accept()` 并返回 `True`,使 Qt 不再走全局快捷键派发,而是把普通 `KeyPress` 交给输入框(控件自身 `eventFilter` 再把 `Up`/`Down` 映射到 `_history_prev()`/`_history_next()` 并消费掉)——因此 `Left`/`Right` 正常移动光标、`Up`/`Down` 只翻历史命令、空格与 `L` 正常输入文本,`Escape` 不清选区,主窗口的 ±1 st 变调槽也不会触发。移开控制台焦点后,`Up`/`Down` 经 `_bind_shortcut` 绑定调用 `step_pitch(±1.0)` 调整变调。
 3. **例外**:`F11`(全屏)与 `Ctrl+J`(控制台开关)设置 `allow_in_console=True`,在控制台聚焦时依然可用,避免用户"困在全屏/找不到控制台"。
 
 ### 4.11 控制台命令分发与 Windows 路径解析
@@ -150,6 +161,12 @@ UI 侧由 `MainWindow._on_play_tick`(30 ms `QTimer`)轮询 `is_playing` / `curre
 - `pixi.lock` 中记录了包的完整 URL(`https://conda.anaconda.org/conda-forge/...`)。若把 `pixi.toml` 的 `channels` 改为镜像 URL,会使 lock 中 channel 来源失配并触发重新求解。
 - pixi 支持在 **`config.toml`**(而非 `pixi.toml`)中配置 `[mirrors]`,在下载与仓库元数据请求阶段把 `https://conda.anaconda.org/conda-forge` 重定向到镜像列表(清华 → 中科大 → 官方源回退),同时保持 manifest 的 `channels` 和 `pixi.lock` 内容完全不变。
 - 仓库提交模板 `config/pixi-mirror.toml`,本机复制为项目级 `.pixi/config.toml` 即生效(`.pixi/` 被 gitignore,不污染提交);已用 `pixi config list mirrors`、`pixi lock --dry-run`(`lock file would not change`)与 `pixi install --locked` 验证兼容。PyPI 加速继续由 `pixi.toml` 原有 `[pypi-options]` 提供。Git `origin` 保持官方 GitHub 地址不变。
+
+### 4.13 无 CUDA 主机的 `__cuda` 约束规避
+
+- `pixi.toml` 配置 `[activation] env = { CONDA_OVERRIDE_CUDA = "12.8" }`,为激活后的子进程统一注入 `CONDA_OVERRIDE_CUDA=12.8`(在 CUDA ≥12.8 开发机上同样兼容,分析/播放均用 CPU)。
+- **关键机制限制**:pixi 0.87 的 `pixi run` 主机预检在激活环境之前执行,只读取父进程环境变量检测 `__cuda`;若本机驱动报告 `__cuda=12.0` 而 lock 中 ffmpeg 包记录含 `constrains: __cuda >=12.8`,预检会在 `[activation] env` 生效前直接报错。仅写 activation env 无法通过该预检。
+- 因此 lock 中 ffmpeg 保持 `9.0.1` 版本不变,但构建从 CUDA 变体 `_900` 重锁为 CPU 构建 `gpl_h5b1f16c_101`(`constrains` 不含 `__cuda`)。CPU ffmpeg 的 `constrains` 预检不再触发,激活后子进程又能拿到 `12.8` 覆盖值;`pixi.lock` 包下载 URL 仍为官方 conda-forge,镜像继续通过 `.pixi/config.toml` 的 `[mirrors]` 透明重定向。
 
 ## 5. 状态与生命周期
 

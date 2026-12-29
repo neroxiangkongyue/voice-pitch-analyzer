@@ -19,6 +19,11 @@ sounddevice = "*"
 numpy = "*"
 scipy = "*"
 
+[activation]
+# Inject CONDA_OVERRIDE_CUDA=12.8 into activated processes (analysis/playback use CPU).
+# Lock uses CPU ffmpeg build so pixi's pre-activation host check also passes.
+env = { CONDA_OVERRIDE_CUDA = "12.8" }
+
 [pypi-options]
 index-url = "https://pypi.tuna.tsinghua.edu.cn/simple/"
 extra-index-urls = [

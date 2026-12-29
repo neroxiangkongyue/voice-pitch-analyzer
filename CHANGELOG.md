@@ -7,6 +7,10 @@
 
 ### Added
 
+- **人声基频默认范围扩至 50–1000 Hz**:`extract_pitch` 默认 `fmax` 由 500 改为 1000 Hz,避免女声/假声高音截断;磁盘缓存键纳入实际 `fmin`/`fmax` 并将版本串升级为 `v3`,防止旧 500 Hz 上限缓存误命中
+- **录音自动上图 + 原始音频回听**:新增 `RecordedTake` 数据类与 `MainWindow._takes` 列表,与视图 overlay 一一对应(编号取 `len(_takes)` 从 1 连续);有文档录音叠加黄线后保留原音频,新增工具栏「回听录音」按钮、`_play_take(index=None)` 及 `_play_offset` 播放头对齐(回听为原始音调,不随变调);清空叠加或切换文档同步清空 `_takes`;控制台新增 `play-take [序号]`(别名 `ptake`,省略或 `0` 表示最近一次)与 `takes` 命令
+- **快捷升降调**:控制栏变调输入框旁新增紧凑「降调 / 原调 / 升调」按钮;新增 `MainWindow.step_pitch(delta_st)` / `reset_pitch()`(夹在 spinbox 范围内);新增 `Up`(+1 st)/ `Down`(-1 st)快捷键并复用双层控制台焦点隔离(控制台内 Up/Down 仍只翻历史命令);`pitch` 命令扩展 `pitch up [步长]`、`pitch down [步长]`(默认 1.0,非法步长或超范围抛 `ConsoleCommandError`)与 `pitch reset` / `pitch orig`
+- 新增 `tests/test_features.py`(12 项 `unittest.TestCase` 测试,覆盖 pYIN 参数与缓存 key、录音 take 保存/回听偏移/清理不变量/无文档分支、`play-take`/`takes` 正常与越界、变调按钮/命令/夹取与 Up/Down 焦点隔离);`unittest discover` 总计 39 项
 - **默认全屏运行**:`main()` 启动调用 `showFullScreen()`;新增 `F11` 全局快捷键与 `fullscreen [on|off]` 命令随时切换/退出全屏,退出时恢复进入前的最大化状态
 - **右侧交互控制台**:主窗口改为水平 `QSplitter` 左右分栏(初始约 75% 原界面 : 25% 控制台,右栏最小宽 280px,拉伸因子 3:1,窗口显示后按实际宽度设定初始 sizes)
 - 新增 `src/console_commands.py`(纯逻辑、无 Qt 依赖的 `ConsoleController` 命令分发、`parse_command_line` Windows 路径友好解析、`ConsoleCommandError` 友好错误)与 `src/console_panel.py`(`ConsolePanel` 彩色等宽只读日志、命令输入行、Up/Down 历史、Tab 补全)
@@ -31,7 +35,7 @@
 
 ### Environment / 工程
 
-- 保持 `pixi.toml` 的 `channels = ["conda-forge"]` 与 `pixi.lock` 完全不变(验证 `pixi lock --dry-run` 输出 `lock file would not change`、`pixi install --locked` 通过),conda 加速走 pixi `config.toml` 的 `[mirrors]` 下载重定向;Git `origin` 保持官方 GitHub 地址不变
+- `pixi.toml` 新增 `[activation] env` 自动注入 `CONDA_OVERRIDE_CUDA=12.8`,并将 lock 中 ffmpeg 9.0.1 从带 `__cuda >=12.8` 约束的 CUDA 构建重锁为同版本 CPU 构建 `gpl_h5b1f16c_101`(及少量必要传递依赖 build/版本对齐,所有 URL 仍为官方 `conda.anaconda.org`,`channels = ["conda-forge"]` 不变);解决 pixi 0.87 预检先于 activation 导致无 CUDA 机器 `pixi run` 被拒的问题,实测清空 `CONDA_OVERRIDE_CUDA` 后 `pixi run` 与 `pixi lock --check` 均通过;conda 加速继续走 `.pixi/config.toml` 的 `[mirrors]` 下载重定向,Git `origin` 保持官方 GitHub 地址不变
 
 ### 计划中
 
@@ -71,7 +75,7 @@
 ### Added
 
 - 音频文件加载:wav / flac(soundfile 原生)与 mp3 / m4a / aac(ffmpeg 转码 16 kHz 单声道),支持对话框多选与拖拽导入
-- pYIN 基频提取(librosa,50–500 Hz)与自动频率轴适配(5%/95% 分位数 + 边距)
+- pYIN 基频提取(librosa)与自动频率轴适配(5%/95% 分位数 + 边距;搜索上限在 Unreleased 扩至 1000 Hz)
 - 自绘音高曲线视图(QGraphicsView):发声段蓝色实线、未发声帧灰色虚线、时间/频率自适应网格
 - 七档缩放(0.25×–16×):工具栏按钮、滑块、`Ctrl+滚轮`、`Ctrl+左键拖拽` 手势
 - 时间选区:左键拖拽框选,支持"播放选区"右键菜单
