@@ -5,6 +5,34 @@
 
 ## [Unreleased]
 
+### Added
+
+- **默认全屏运行**:`main()` 启动调用 `showFullScreen()`;新增 `F11` 全局快捷键与 `fullscreen [on|off]` 命令随时切换/退出全屏,退出时恢复进入前的最大化状态
+- **右侧交互控制台**:主窗口改为水平 `QSplitter` 左右分栏(初始约 75% 原界面 : 25% 控制台,右栏最小宽 280px,拉伸因子 3:1,窗口显示后按实际宽度设定初始 sizes)
+- 新增 `src/console_commands.py`(纯逻辑、无 Qt 依赖的 `ConsoleController` 命令分发、`parse_command_line` Windows 路径友好解析、`ConsoleCommandError` 友好错误)与 `src/console_panel.py`(`ConsolePanel` 彩色等宽只读日志、命令输入行、Up/Down 历史、Tab 补全)
+- 控制台命令集:`help/?`、`open/load`、`files/ls`、`use`、`play/p`、`stop`、`sel`、`mark`、`clear/unsel`、`prev`、`next`、`loop`、`zoom`、`pitch`、`rec/record`、`clear-overlay/clean`、`seek`、`focus`、`status/info`、`fullscreen`、`console hide|show|toggle`、`quit/exit`
+- 控制台隐藏/恢复多入口:面板"隐藏"按钮、`console` 命令、工具栏"控制台"勾选按钮与 `Ctrl+J` 快捷键(`MainWindow.toggle_console` 恢复显示时自动聚焦输入框)
+- `PitchView.set_selection(start, end=None)`:公开的编程式选区/单点标记接口(夹取到 `[0, duration]`,重绘并发 `selection_changed`)
+- `MainWindow` 公开控制方法 `toggle_fullscreen(force=None)`、`set_console_visible(visible)`、`is_console_visible()`、`toggle_console()`
+- 新增 `tests/test_console.py`(27 项,兼容 `unittest` 与 `pytest`,含 offscreen 下分栏比例、默认全屏、控制台聚焦时 Space/方向键/L/Esc 快捷键隔离及 6 项 QA 边界回归测试,播放与录音均以 mock 隔离硬件)
+- `config/pixi-mirror.toml` conda-forge 国内镜像加速模板(清华 → 中科大 → 官方回退),通过项目级 `.pixi/config.toml` 的 `[mirrors]` 生效
+
+### Changed
+
+- 快捷键隔离:原 `Space`/`Escape`/`Left`/`Right`/`L` 全局快捷键改为带控制台焦点守卫的窗口快捷键,配合输入框 `ShortcutOverride` 拦截,在控制台输入时不再触发播放、选区微调、循环或清选区
+
+### Fixed
+
+- 控制台修复 QA 回归项:无句子时 `next/prev` 不再误报旧选区;`pitch` 回报采用 spinbox 实际值;`play` 按视图实际夹取选区播放并拒绝越界起点/失败启动;`use` 拒绝空白子串并友好提示负序号越界;解析前检查引号配对(兼容末尾反斜杠与嵌套异种引号);工具栏/`set_console_visible`/`console show` 恢复控制台时统一同步勾选态并聚焦输入框
+
+### Docs
+
+- 同步 README(界面速览、控制台命令表、F11 与镜像说明)、usage、design、api、requirements、roadmap、development 文档
+
+### Environment / 工程
+
+- 保持 `pixi.toml` 的 `channels = ["conda-forge"]` 与 `pixi.lock` 完全不变(验证 `pixi lock --dry-run` 输出 `lock file would not change`、`pixi install --locked` 通过),conda 加速走 pixi `config.toml` 的 `[mirrors]` 下载重定向;Git `origin` 保持官方 GitHub 地址不变
+
 ### 计划中
 
 - 基频分析移入工作线程并增加进度反馈(见 [roadmap](docs/roadmap.md) B-8)

@@ -1,0 +1,14 @@
+# Pixi 镜像加速配置（conda-forge 国内镜像）
+#
+# 用法：将本文件复制为项目根目录下的 .pixi/config.toml（项目级配置，已被 .gitignore 忽略），
+# 或合并其中的 [mirrors] 段落到全局 ~/.pixi/config.toml。
+# 说明：镜像在下载阶段重定向 conda-forge 请求，不修改 pixi.toml 的 channels URL，
+# 因此不会改变 pixi.lock 中记录的包 URL 与哈希，完全兼容现有 lock 文件。
+# 列表末尾保留官方源作为回退；若主镜像不可用，可手动调整顺序。
+
+[mirrors]
+"https://conda.anaconda.org/conda-forge" = [
+    "https://mirrors.tuna.tsinghua.edu.cn/anaconda/cloud/conda-forge",
+    "https://mirrors.ustc.edu.cn/anaconda/cloud/conda-forge",
+    "https://conda.anaconda.org/conda-forge",
+]

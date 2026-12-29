@@ -64,7 +64,7 @@ pYIN 基频提取,返回 `(times, f0, voiced_confidence)`。
 
 | 成员 | 行为 |
 | ---- | ---- |
-| `play(audio, sr, start=0.0, end=None) -> None` | **立即返回**,播放 `audio[start*sr : end*sr]` 片段(end 为 None 时播到结尾)。先停止旧播放;空片段静默返回;设备启动失败时抛出异常并复位状态。每块(512 帧,16 kHz 下约 32 ms)更新一次 `current_time` |
+| `play(audio, sr, start=0.0, end=None) -> bool` | **立即返回**,播放 `audio[start*sr : end*sr]` 片段(end 为 None 时播到结尾)。先停止旧播放;空片段返回 `False`;设备启动失败时抛出异常并复位状态;成功启动流返回 `True`。每块(512 帧,16 kHz 下约 32 ms)更新一次 `current_time` |
 | `stop() -> None` | 置位停止标志(下一回调块抛 `CallbackStop`),并等待后台线程退出(至多 0.5 s);返回时资源已释放、`is_playing` 必为 False。无播放时幂等 |
 | `is_playing: bool` | 是否正在播放(只读) |
 | `current_time: float` | 当前播放位置,**音频时间轴上的绝对秒数**(`start + 已播放时长`;只读) |
@@ -79,7 +79,7 @@ pYIN 基频提取,返回 `(times, f0, voiced_confidence)`。
 
 | 信号 | 参数 | 触发时机 |
 | ---- | ---- | -------- |
-| `selection_changed` | `(start_time: float, end_time: float)` | 左键拖拽选区释放后 |
+| `selection_changed` | `(start_time: float, end_time: float)` | 左键拖拽选区释放后,或调用 `set_selection` / `nudge_selection` / `clear_selection` 改变选区后 |
 
 **公开方法**
 
@@ -89,6 +89,10 @@ pYIN 基频提取,返回 `(times, f0, voiced_confidence)`。
 | `set_title(title: str)` | 设置视图左上角标题文本 |
 | `set_zoom(zoom: float)` | 设置缩放倍率并重绘;显示时长 = 总时长 ÷ zoom |
 | `set_playhead(time_val: float)` | 更新播放头位置;`time_val < 0` 隐藏播放头 |
+| `set_selection(start: float, end: float \| None = None) -> None` | 编程式设置时间选区或单点标记(秒):`end=None` 或 `start==end` 表示单点标记;起止均夹取到 `[0, duration]`,若 `start > end` 则交换;重置句游标 `_sentence_cursor=-1`,调用 `_redraw()` 重绘选区并发出 `selection_changed(s, e)`。外部代码不应直接改 `_selection_start` 私有字段 |
+| `clear_selection() -> None` | 清除选区/标记并重置为 `(-1, -1)`,发出 `selection_changed` |
+| `set_zoom_to_range(t0: float, t1: float) -> None` | 将时间范围 `[t0, t1]` 缩放到绘图区,并通过 `parent._on_custom_zoom` 同步主窗口缩放标签/滑块 |
+| `ensure_visible(t: float) -> bool` | 平移视图窗口使时间点 `t` 可见,返回是否发生了平移 |
 | `setDragAccept(enabled: bool)` | 开关拖放接受 |
 | `selection_start_time() -> float` / `selection_end_time() -> float` | 返回当前选区起止时间;无选区时为 `-1.0` |
 
@@ -108,6 +112,65 @@ pYIN 基频提取,返回 `(times, f0, voiced_confidence)`。
 
 ⚠ 视图内部假定 `parent`(即 `MainWindow`)具有 `_zoom_to_index`、`_start_playback`、`_load_file` 等成员,存在双向耦合(见 [roadmap](roadmap.md) B-7)。
 
+## console_commands.py
+
+纯逻辑控制台命令解析与分发模块,**不 import PySide6 / Qt**,可在无 GUI 环境下直接单测。`window` 上下文可以是 `MainWindow`,也可以是具备相同接口的测试替身。
+
+### `class ConsoleCommandError(Exception)`
+
+携带面向用户的中文错误信息的异常。命令参数数量/格式错误、状态不满足(如未加载音频执行 `play`)、未知命令等均抛出此异常,而不是让底层异常直接冒泡到界面。
+
+### `parse_command_line(line: str) -> list[str]`
+
+把一行命令字符串解析为 token 列表。分词前先用引号配对状态机检查全行:双引号内的单引号、单引号内的双引号不切换外层引号状态,反斜杠不转义引号(因此 `"D:\folder\"` 末尾反斜杠不会吞掉闭合引号);存在未闭合的单/双引号(包括引号嵌在 token 中段的情况)立即抛出 `ConsoleCommandError`。随后使用 `shlex.shlex(posix=False)` + `whitespace_split=True` + `commenters=""` 分词,保留 Windows 路径中的反斜杠并支持 `#` 字符,最后剥除成对的首尾单/双引号。空白行返回 `[]`。
+
+### `CommandSpec` (dataclass, frozen)
+
+字段:`name: str`(规范名)、`aliases: tuple[str, ...]`(别名元组,可为空)、`usage: str`(用法示例)、`summary: str`(简短说明)、`handler: Callable[[list[str]], str]`(参数列表处理函数);属性 `all_names` 返回 `(name, *aliases)`。
+
+### `class ConsoleController(window: Any)`
+
+**方法**
+
+| 方法 | 行为 |
+| ---- | ---- |
+| `execute(line: str) -> str` | 解析并执行一行命令(命令名不区分大小写);空行返回 `""`;成功返回结果文本;失败抛出 `ConsoleCommandError` |
+| `command_names() -> list[str]` | 返回全部规范名与别名组成的排序列表(共 31 个名字,覆盖 22 个规范命令) |
+| `completions(prefix: str) -> list[str]` | 返回以 `prefix`(不区分大小写)为前缀的命令名/别名候选,用于 Tab 补全 |
+| `help_text(topic: str \| None = None) -> str` | 生成全部命令对齐帮助表,或指定命令(规范名/别名)的单条帮助;未知主题抛 `ConsoleCommandError` |
+
+支持的全部命令:`help`(`?`)、`open`(`load`)、`files`(`ls`)、`use`、`play`(`p`)、`stop`、`sel`、`mark`、`clear`(`unsel`)、`prev`、`next`、`loop`、`zoom`、`pitch`、`rec`(`record`)、`clear-overlay`(`clean`)、`seek`、`focus`、`status`(`info`)、`fullscreen`、`console`、`quit`(`exit`)。具体参数与示例见 [usage §7.2](usage.md)。
+
+命令边界行为约定:
+- `prev` / `next` 依据 `window._step_sentence(delta) -> bool` 的成功标志判断;无可用句子时返回 `"没有可用的句子"`,不拿旧选区冒充新选区。
+- `pitch` 在 `setValue` 后读取 `_pitch_spin.value()` 生成回报文本,与实际半音值及比例标签一致。
+- `play [start [end]]` 以 `pv.set_selection` 后视图实际的选区起止时间与视图有效时长为准;起点夹取后到达/超出视图有效末尾、区间为空、或无参起点位于末尾时抛 `ConsoleCommandError`;若 `window._start_playback` 返回 `False` 也抛出 `ConsoleCommandError` 而不假报成功。
+- `use` 的查询串先去空白,空串立即抛 `ConsoleCommandError`;带 `+`/`-` 号的整数按序号处理,越界(含负序号)提示有效序号范围。
+- `console hide|show|toggle` 调用 `set_console_visible`:显示时聚焦命令输入框并同步工具栏勾选态,隐藏时不抢工具栏焦点。
+
+## console_panel.py
+
+### `class ConsolePanel(QWidget)`
+
+右侧控制台 UI 面板。上方为只读 `QTextBrowser` 日志(等宽字体、浅灰白底),下方为 `>` 提示符与 `QLineEdit` 输入框,顶部标题栏右侧带"隐藏"按钮。
+
+| 成员 | 说明 |
+| ---- | ---- |
+| `command_executed: Signal(str, bool)` | 一次非空命令执行结束后发出,参数为 `(command_line, ok)` |
+| `hidden: Signal` / `shown: Signal` | 面板 `hideEvent` / `showEvent` 时发出,供主窗口同步工具栏勾选状态 |
+| `input_edit -> QLineEdit` (只读属性) | 命令输入框控件 |
+| `log_view -> QTextBrowser` (只读属性) | 只读日志控件 |
+| `append_message(text: str, level: str = "normal") -> None` | 追加日志并按级别着色(`normal` / `success` / `error` / `echo` / `info`),HTML 自动转义、保留换行并滚动到底部 |
+| `run_command(line: str) -> str` | 记录历史、蓝色回显 `> line` 并调用 `controller.execute`;成功追加结果日志并返回结果字符串,失败捕获 `ConsoleCommandError` 与兜底异常、以 `error` 颜色写入日志并返回 `""`,绝不向 Qt 事件循环抛异常 |
+| `focus_input() -> None` | 将键盘焦点设置到输入框 |
+
+**键盘与焦点行为**
+
+- `Enter`(`returnPressed`):清空输入框并执行当前内容;
+- `Up` / `Down`:在命令历史中后退/前进(相邻重复命令去重,回到最新位置时恢复未提交的草稿);
+- `Tab`:对首个 token(命令名)做前缀补全,多个匹配时补公共前缀并打印候选列表;
+- 对输入框的 `ShortcutOverride` 事件拦截 `Space / Left / Right / L / Escape / Up / Down` 并 `accept()`,配合 `MainWindow` 的槽函数焦点守卫,实现双层快捷键隔离。
+
 ## main_window.py
 
 ### `class MainWindow(QMainWindow)`
@@ -121,7 +184,7 @@ pYIN 基频提取,返回 `(times, f0, voiced_confidence)`。
 **对子视图回调暴露的成员**(被 `PitchView` 直接调用,构成耦合面):
 
 - `_zoom_to_index(idx: int)`:统一缩放入口,更新滑块、倍率标签并转发 `PitchView.set_zoom`;
-- `_start_playback(start, end=None)`:非阻塞播放当前文档的 `[start, end)` 区间(end ≤ 0 时播放全部),并启动 30 ms 轮询定时器;
+- `_start_playback(start, end=None) -> bool`:非阻塞播放当前文档的 `[start, end)` 区间(end ≤ 0 或 None 时播放全部),成功启动流后返回 `True` 并启动 30 ms 轮询定时器;无文档、空区间或设备启动失败时复位播放界面并返回 `False`;
 - `_load_file(path: str)`:已加载过的路径直接切换文档;新路径执行 加载 → 分析 → 入列 → 激活;失败弹窗。
 
 **其他槽/事件**
@@ -136,11 +199,25 @@ pYIN 基频提取,返回 `(times, f0, voiced_confidence)`。
 | `_on_toggle_play()` | 播放/停止切换;播放时播选区(无选区播全部) |
 | `_stop_playback()` / `_reset_play_ui()` | 停止播放并复位按钮、播放头与位置标签 |
 | `_on_play_tick()` | 30 ms 定时轮询:刷新播放头与位置标签;检测到播放结束(含自然播完)后复位界面 |
+| `toggle_fullscreen(force: bool \| None = None) -> bool` | `force=None` 时切换全屏,否则显式进入/退出全屏;退出时恢复进入前的最大化或普通窗口状态,返回最新 `isFullScreen()` |
+| `set_console_visible(visible: bool) -> bool` | 显示或隐藏右侧控制台面板并同步工具栏"控制台"勾选按钮:显示时聚焦命令输入框;隐藏时仅在焦点位于控制台内才移到曲线视图(不抢工具栏按钮焦点);返回面板可见性。工具栏 `toggled` 与 `console show/hide` 命令均走此入口 |
+| `is_console_visible() -> bool` | 返回右侧面板在主窗口中是否可见(`isVisibleTo(self)`) |
+| `toggle_console() -> bool` | 切换控制台显隐;若变为可见则同时聚焦命令输入框;返回可见性 |
 | `dragEnterEvent / dragMoveEvent / dropEvent` | 主窗口拖放导入 |
+
+**控制台与布局相关成员**
+
+- `console_controller: ConsoleController`:持有 `self` 作为窗口上下文的命令分发器;
+- `_console_panel: ConsolePanel`:右侧控制台面板(`minimumWidth=280`),可通过 `win._console_panel` 访问(或直接用公开方法控制显隐);
+- `_main_splitter: QSplitter` / `_left_container: QWidget`:水平分栏与左侧原界面容器,拉伸因子为 3 : 1,初始尺寸由 `QTimer.singleShot(0, self._apply_initial_splitter_sizes)` 设为约 75% : 25%。
+
+**快捷键行为**
+
+`Space`、`Escape`、`Left`、`Right`、`L` 均为 `WindowShortcut` 上下文且带焦点守卫:当 `QApplication.focusWidget()` 是 `_console_panel` 内部控件时不执行原动作。`F11`(`toggle_fullscreen`)和 `Ctrl+J`(`toggle_console`)在控制台聚焦时依然生效。
 
 ### `main()`
 
-创建 `QApplication`、应用 Fusion 风格、显示 `MainWindow` 并进入事件循环。须经 `python -m src.main` 调用,以保证 DLL 预加载先生效(见 [design §4.1](design.md))。
+获取已有或新建 `QApplication`、应用 Fusion 风格、实例化 `MainWindow` 并调用 **`win.showFullScreen()` 默认全屏显示**后进入事件循环。须经 `python -m src.main` 调用,以保证 DLL 预加载先生效(见 [design §4.1](design.md))。
 
 ## main.py
 

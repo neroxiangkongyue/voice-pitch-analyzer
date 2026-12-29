@@ -46,7 +46,7 @@ pYIN 分析在 UI 线程同步执行,长音频加载期间界面冻结且无提�
 | F-5 | 多文件对比 | 同屏叠加多条曲线(依赖 B-3) |
 | F-6 | 频谱图视图 | F0 曲线下方叠加频谱/语谱图 |
 | F-7 | 打包发布 | PyInstaller / pixi 打包为免安装 exe;支持 macOS/Linux(platforms 与 DLL 预加载需适配) |
-| F-8 | 自动化测试 | 算法层 pytest 单测(构造正弦波验证 pyin 输出);UI 层 Qt 测试 |
+| F-8 | 自动化测试 | 已有基础落地:`tests/test_console.py` 以 `unittest` 兼容形式覆盖命令解析/逻辑与 offscreen Qt UI 测试(播放/录音 mock),`test_sentences.py` / `test_pitch_shift.py` 覆盖句子与变调;后续可补 CI 中引入 pytest 与更多正弦波 pYIN 端到端用例 |
 
 ## 工程事项
 

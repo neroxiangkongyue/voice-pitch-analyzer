@@ -22,6 +22,8 @@ from src.audio_recorder import AudioRecorder
 from src.audio_player import AudioPlayer
 from src.pitch_view import PitchView
 from src.pitch_shift import semitone_ratio, shift_audio
+from src.console_commands import ConsoleController
+from src.console_panel import ConsolePanel
 
 
 SUPPORTED_EXTS = "Audio Files (*.wav *.mp3 *.flac *.m4a *.aac *.ogg);;All Files (*)"
@@ -152,20 +154,105 @@ class MainWindow(QMainWindow):
     # ── UI Build ──────────────────────────────────────────────────
 
     def _build_ui(self):
-        central = QWidget()
-        self.setCentralWidget(central)
-        layout = QVBoxLayout(central)
+        # Root splitter: left 75% original UI, right 25% interactive console.
+        root = QWidget()
+        self.setCentralWidget(root)
+        root_layout = QHBoxLayout(root)
+        root_layout.setContentsMargins(0, 0, 0, 0)
+        root_layout.setSpacing(0)
+
+        self._left_container = QWidget()
+        layout = QVBoxLayout(self._left_container)
         layout.setContentsMargins(6, 6, 6, 6)
         layout.setSpacing(4)
 
         self._build_toolbar(layout)
         self._build_pitch_view(layout)
         self._build_controls(layout)
-        self._build_statusbar()
 
+        self._main_splitter = QSplitter(Qt.Orientation.Horizontal)
+        self._main_splitter.addWidget(self._left_container)
+
+        self.console_controller = ConsoleController(self)
+        self._console_panel = ConsolePanel(self.console_controller, parent=self)
+        self._console_panel.setMinimumWidth(280)
+        self._main_splitter.addWidget(self._console_panel)
+        self._main_splitter.setStretchFactor(0, 3)
+        self._main_splitter.setStretchFactor(1, 1)
+        self._main_splitter.setChildrenCollapsible(False)
+        self._console_panel.command_executed.connect(self._on_console_command_executed)
+        self._console_panel.hidden.connect(self._sync_console_button)
+        self._console_panel.shown.connect(self._sync_console_button)
+
+        root_layout.addWidget(self._main_splitter)
+
+        self._build_statusbar()
         self._setup_shortcuts()
 
         self._file_list.addItem(QListWidgetItem("— 拖拽或导入音频文件 —"))
+        # Apply the 75:25 initial ratio once the window has a real (fullscreen) width.
+        QTimer.singleShot(0, self._apply_initial_splitter_sizes)
+
+    def _apply_initial_splitter_sizes(self):
+        """Set initial splitter sizes so the console takes ~25% of the width."""
+        total = self._main_splitter.width()
+        if total <= 0:
+            total = max(1280, self.width())
+        min_right = self._console_panel.minimumWidth()
+        right = max(min_right, int(round(total * 0.25)))
+        right = min(right, max(min_right, total - 200))
+        self._main_splitter.setSizes([max(0, total - right), right])
+
+    @Slot(str, bool)
+    def _on_console_command_executed(self, command_line: str, ok: bool):
+        name = command_line.split()[0] if command_line else ""
+        self.statusBar().showMessage(
+            f"控制台命令 {name}: {'完成' if ok else '失败'}", 3000
+        )
+
+    def toggle_fullscreen(self, force: bool | None = None) -> bool:
+        """Toggle or explicitly set fullscreen state; returns the new state."""
+        target = (not self.isFullScreen()) if force is None else bool(force)
+        if target:
+            if not self.isFullScreen():
+                self._maximized_before_fullscreen = self.isMaximized()
+            self.showFullScreen()
+        else:
+            if getattr(self, "_maximized_before_fullscreen", False):
+                self._maximized_before_fullscreen = False
+                self.showMaximized()
+            else:
+                self.showNormal()
+        return self.isFullScreen()
+
+    def set_console_visible(self, visible: bool) -> bool:
+        """Show/hide the console, syncing button state and focusing input on show."""
+        if not hasattr(self, "_console_panel"):
+            return False
+        visible = bool(visible)
+        if not visible and self._console_has_focus():
+            self._pv.setFocus(Qt.FocusReason.OtherFocusReason)
+        self._console_panel.setVisible(visible)
+        self._sync_console_button()
+        shown = self._console_panel.isVisibleTo(self)
+        if visible and shown:
+            self._console_panel.focus_input()
+        return shown
+
+    def _sync_console_button(self):
+        btn = getattr(self, "_console_btn", None)
+        if btn is not None and hasattr(self, "_console_panel"):
+            btn.blockSignals(True)
+            btn.setChecked(self._console_panel.isVisibleTo(self))
+            btn.blockSignals(False)
+
+    def toggle_console(self) -> bool:
+        """Toggle console visibility; focuses the input when showing. Returns visibility."""
+        return self.set_console_visible(not self.is_console_visible())
+
+    def is_console_visible(self) -> bool:
+        """Return whether the right-hand console panel is shown in the main window."""
+        return self._console_panel.isVisibleTo(self)
 
     def _build_toolbar(self, layout: QVBoxLayout):
         toolbar = QToolBar()
@@ -225,6 +312,17 @@ class MainWindow(QMainWindow):
         self._zoom_label.setAlignment(Qt.AlignmentFlag.AlignCenter)
         self._zoom_label.setMinimumWidth(56)
         toolbar.addWidget(self._zoom_label)
+
+        toolbar.addSeparator()
+
+        self._console_btn = QPushButton("控制台")
+        self._console_btn.setCheckable(True)
+        self._console_btn.setChecked(True)
+        self._console_btn.setFixedHeight(28)
+        self._console_btn.setToolTip("显示/隐藏右侧控制台 (Ctrl+J)")
+        # set_console_visible 在显示时同步勾选态并把焦点交给命令输入框。
+        self._console_btn.toggled.connect(self.set_console_visible)
+        toolbar.addWidget(self._console_btn)
 
         layout.addWidget(toolbar)
 
@@ -298,11 +396,38 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage("就绪")
 
     def _setup_shortcuts(self):
-        QShortcut(QKeySequence(Qt.Key_Space), self, activated=self._on_toggle_play)
-        QShortcut(QKeySequence(Qt.Key_Escape), self, activated=self._on_clear_selection)
-        QShortcut(QKeySequence(Qt.Key_Left), self, activated=lambda: self._pv.nudge_selection(-0.01))
-        QShortcut(QKeySequence(Qt.Key_Right), self, activated=lambda: self._pv.nudge_selection(0.01))
-        QShortcut(QKeySequence(Qt.Key_L), self, activated=lambda: self._toggle_loop())
+        self._shortcuts: list[QShortcut] = []
+        self._bind_shortcut(Qt.Key_Space, self._on_toggle_play)
+        self._bind_shortcut(Qt.Key_Escape, self._on_clear_selection)
+        self._bind_shortcut(Qt.Key_Left, lambda: self._pv.nudge_selection(-0.01))
+        self._bind_shortcut(Qt.Key_Right, lambda: self._pv.nudge_selection(0.01))
+        self._bind_shortcut(Qt.Key_L, lambda: self._toggle_loop())
+        # F11 / Ctrl+J stay active in the console so fullscreen and panel can be escaped.
+        self._bind_shortcut(Qt.Key_F11, self.toggle_fullscreen, allow_in_console=True)
+        self._bind_shortcut("Ctrl+J", self.toggle_console, allow_in_console=True)
+
+    def _bind_shortcut(self, key, callback, allow_in_console: bool = False):
+        """Create a window-level shortcut whose slot is suppressed in the console.
+
+        The focus guard prevents playback/selection side effects even for key events
+        delivered directly via QTest (which can bypass ShortcutOverride filtering).
+        """
+        def guarded():
+            if not allow_in_console and self._console_has_focus():
+                return
+            callback()
+
+        seq = key if isinstance(key, QKeySequence) else QKeySequence(key)
+        sc = QShortcut(seq, self, context=Qt.ShortcutContext.WindowShortcut)
+        sc.activated.connect(guarded)
+        self._shortcuts.append(sc)
+
+    def _console_has_focus(self) -> bool:
+        focus = QApplication.focusWidget()
+        if focus is None or not hasattr(self, "_console_panel"):
+            return False
+        panel = self._console_panel
+        return focus is panel.input_edit or panel.isAncestorOf(focus)
 
     @Slot()
     def _on_clear_selection(self):
@@ -524,16 +649,18 @@ class MainWindow(QMainWindow):
         self.statusBar().showMessage(f"已清空 {n} 条录音曲线")
 
     @Slot()
-    def _step_sentence(self, delta: int):
+    def _step_sentence(self, delta: int) -> bool:
+        """Select the adjacent sentence; return False when none is available."""
         if not hasattr(self, "_pv") or self._doc is None:
             self.statusBar().showMessage("请先加载音频")
-            return
+            return False
         if not self._pv.adjacent_sentence(delta):
             self.statusBar().showMessage("没有可用的句子")
-            return
+            return False
         s = self._pv.selection_start_time()
         e = self._pv.selection_end_time()
         self.statusBar().showMessage(f"句子: {s:.2f}s – {e:.2f}s")
+        return True
 
     # ── Playback ──────────────────────────────────────────────────
 
@@ -585,10 +712,10 @@ class MainWindow(QMainWindow):
         self._shifted_audio_cache = (cache_id, self._pitch_shift_semitones, audio)
         return audio, doc.sr
 
-    def _start_playback(self, start: float, end: float | None = None):
-        """Play [start, end) of the active document; end<=0 plays everything."""
+    def _start_playback(self, start: float, end: float | None = None) -> bool:
+        """Play [start, end); end<=0/None plays to end. Return True if playback started."""
         if self._doc is None:
-            return
+            return False
         try:
             audio, sr = self._playback_audio()
             started = self._player.play(
@@ -600,13 +727,14 @@ class MainWindow(QMainWindow):
         except Exception as e:
             self._reset_play_ui()
             QMessageBox.critical(self, "播放失败", f"无法播放音频:\n{e}")
-            return
+            return False
         if not started:
             # Nothing to play (e.g. selection outside the clip); stay idle.
             self._reset_play_ui()
-            return
+            return False
         self._play_timer.start(30)
         self._play_btn.setText("停止")
+        return True
 
     def _stop_playback(self):
         self._player.stop()
@@ -685,14 +813,14 @@ class MainWindow(QMainWindow):
 
 
 def main():
-    app = QApplication(sys.argv)
+    app = QApplication.instance() or QApplication(sys.argv)
     try:
         app.setStyle(QStyleFactory.create("Fusion"))
     except Exception:
         pass
 
     win = MainWindow()
-    win.show()
+    win.showFullScreen()
     sys.exit(app.exec())
 
 

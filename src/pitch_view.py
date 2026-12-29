@@ -944,6 +944,23 @@ class PitchView(QGraphicsView):
     def selection_end_time(self) -> float:
         return self._selection_end
 
+    def set_selection(self, start: float, end: float | None = None):
+        """Set a selection [start, end] or a single-point marker at start (seconds).
+
+        Values are clamped to [0, duration]; start/end are swapped if reversed.
+        Redraws the selection rectangle and emits `selection_changed`.
+        """
+        duration = max(0.0, float(self._duration))
+        s = max(0.0, min(float(start), duration))
+        e = s if end is None else max(0.0, min(float(end), duration))
+        if e < s:
+            s, e = e, s
+        self._selection_start = s
+        self._selection_end = e
+        self._sentence_cursor = -1
+        self._redraw()
+        self.selection_changed.emit(s, e)
+
     def clear_selection(self):
         """Remove any selection or single-click marker."""
         if self._selection_start < 0 and self._selection_end < 0:

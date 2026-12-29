@@ -9,10 +9,12 @@
 
 ```
 ┌─────────────────────────── 入口层 ───────────────────────────┐
-│ main.py — Windows DLL 预加载,调用 main_window.main()         │
+│ main.py — Windows DLL 预加载,调用 main_window.main()(全屏显示) │
 ├─────────────────────────── UI 层 ────────────────────────────┤
-│ main_window.MainWindow      主窗口、工具栏/控制栏/状态栏/业务编排 │
+│ main_window.MainWindow      主窗口、左右分栏/全屏、快捷键编排、业务编排 │
 │ pitch_view.PitchView        自绘曲线视图(选区/播放头/缩放手势) │
+│ console_panel.ConsolePanel  控制台面板(日志着色/输入/历史/补全)│
+│ console_commands.ConsoleController  纯逻辑命令解析与分发(不依赖 Qt)│
 ├────────────────────────── 算法层 ────────────────────────────┤
 │ pitch_detector.extract_pitch / detect_frequency_range         │
 ├────────────────────────── 音频 IO 层 ────────────────────────┤
@@ -22,7 +24,7 @@
 └──────────────────────────────────────────────────────────────┘
 ```
 
-依赖方向单向:UI 层 → 算法层 / 音频 IO 层;算法层与音频 IO 层互不依赖,也不反向依赖 UI。
+依赖方向:`MainWindow` 创建并持有 `ConsoleController(self)` 与 `ConsolePanel(controller)`;`ConsolePanel` 只做输入与日志展示并调用 `controller.execute(line)`;`ConsoleController` 通过鸭子类型调用窗口上下文(`MainWindow` 或测试假上下文)的公开/既有方法完成任务,不 import PySide6,也不 import `main_window`(避免循环依赖)。`ConsolePanel` 与 `MainWindow` 单向依赖 `console_commands`。
 
 ## 2. 数据流
 
@@ -58,8 +60,10 @@
 | 模块 | 职责 | 不负责 |
 | ---- | ---- | ------ |
 | `src/main.py` | 在导入 PySide6 之前预加载 Qt DLL(见 §4.1);组装 `QApplication` 并进入事件循环 | 任何业务逻辑 |
-| `src/main_window.py` | 界面搭建、用户动作处理、各模块编排、多文档状态(`AudioDocument` 列表) | 绘制细节、音频算法 |
-| `src/pitch_view.py` | 场景绘制(网格/曲线/选区/播放头)、鼠标与滚轮手势、拖放转发 | 音频解码、分析 |
+| `src/main_window.py` | 界面搭建(75:25 左右分栏与默认全屏)、全局快捷键编排与焦点隔离、用户动作处理、多文档状态(`AudioDocument` 列表) | 绘制细节、音频算法 |
+| `src/pitch_view.py` | 场景绘制(网格/曲线/选区/播放头)、鼠标与滚轮手势、`set_selection` 编程式选区接口、拖放转发 | 音频解码、分析 |
+| `src/console_commands.py` | `parse_command_line` 分词(Windows 路径友好)、`ConsoleController` 命令表分发、`ConsoleCommandError` 友好错误 | Qt 控件、直接弹窗或触碰音频硬件细节 |
+| `src/console_panel.py` | 控制台 UI(只读着色日志 `QTextBrowser`、输入 `QLineEdit`、Up/Down 历史、Tab 补全、`ShortcutOverride` 拦截) | 具体命令业务语义(委托给 `ConsoleController`) |
 | `src/pitch_detector.py` | pYIN 基频估计、显示频率范围估计 | 界面 |
 | `src/audio_loader.py` | 按扩展名分发:wav/flac 用 soundfile;mp3/m4a/aac 调 ffmpeg 转 16 kHz 单声道临时 wav | 录音、播放 |
 | `src/audio_recorder.py` | sounddevice `InputStream` 回调式采集,聚合为 float32 数组 | 播放、文件 IO |
@@ -121,9 +125,35 @@ UI 侧由 `MainWindow._on_play_tick`(30 ms `QTimer`)轮询 `is_playing` / `curre
 - 切换文档(`_activate_document`)复用缓存分析结果、仅重绘视图,并复位缩放(1×)、选区与播放状态;
 - 所有文档仅存在于内存,不持久化。
 
+### 4.9 默认全屏与左右分栏布局(全屏 + 控制台并存)
+
+- **默认全屏**:`main_window.main()` 调用 `win.showFullScreen()`(而非 `show()`),启动即全屏;`MainWindow.toggle_fullscreen(force: bool | None = None) -> bool` 统一处理切换/显式进入/退出,记录进入全屏前的最大化状态并在退出时恢复(`showMaximized()` 或 `showNormal()`)。`F11` 快捷键与 `fullscreen [on|off]` 命令都调用该方法。
+- **左右分栏**:原 `central` 内容移入左侧容器 `_left_container`,与右侧 `ConsolePanel` 一起放进 `QSplitter(Qt.Horizontal)`(`_main_splitter`)作为中央部件的子部件;`setStretchFactor(0, 3)` / `setStretchFactor(1, 1)` 设定 3:1 拉伸权重,`_main_splitter.setChildrenCollapsible(False)` 配合右侧面板 `setMinimumWidth(280)` 防止拖窄消失。窗口显示后通过 `QTimer.singleShot(0, self._apply_initial_splitter_sizes)` 按实际宽度设置 `sizes = [75%, 25%]`(若右侧面板因 280px 最小宽度导致小窗口下比例略高,属正常保护)。
+- **可恢复隐藏**:控制台可通过面板"隐藏"按钮、`console hide|show|toggle` 命令、工具栏可勾选按钮"控制台"或全局 `Ctrl+J` 快捷键切换。所有显隐入口(包括 `set_console_visible(bool)`)都同步工具栏按钮勾选态:隐藏前若焦点位于控制台内则把焦点交还给 `_pv`(焦点在工具栏按钮上时不抢焦点);显示时统一自动聚焦命令输入行。这样无论通过按钮、`Ctrl+J` 还是 `console show` 恢复,随后按 Space 都只会输入空格而不会误关控制台。
+
+### 4.10 快捷键焦点隔离(双层防护)
+
+主窗口的全局快捷键(`Space` 播放切换、`Left/Right` 选区微调、`L` 循环、`Escape` 清选区)若直接注册为默认上下文 `QShortcut`,在控制台输入框聚焦时可能抢占按键或误触发槽函数。本设计采用**两层防护**:
+
+1. **槽函数焦点守卫**:`_setup_shortcuts` 把所有快捷键存入 `self._shortcuts` 并通过 `_bind_shortcut` 包装回调;非 `allow_in_console` 的快捷键在触发时先检查 `_console_has_focus()`(`QApplication.focusWidget()` 是否为 `input_edit` 或其祖先属于 `_console_panel`),若是则直接返回不执行。该层保证即使按键事件绕过 Qt 的 `ShortcutOverride` 过滤(如测试框架直接发送 `KeyPress`),也绝不会产生副作用。
+2. **输入框 `ShortcutOverride` 放行**:`ConsolePanel.eventFilter` 对输入框收到的 `QEvent.ShortcutOverride` 中属于 `Space / Left / Right / L / Escape / Up / Down` 的按键调用 `event.accept()` 并返回 `True`,使 Qt 不再走全局快捷键派发,而是把普通 `KeyPress` 交给 `QLineEdit`——因此方向键能正常移动光标、空格与 `L` 能正常输入文本,`Escape` 也不会清除选区。
+3. **例外**:`F11`(全屏)与 `Ctrl+J`(控制台开关)设置 `allow_in_console=True`,在控制台聚焦时依然可用,避免用户"困在全屏/找不到控制台"。
+
+### 4.11 控制台命令分发与 Windows 路径解析
+
+- **纯逻辑与 UI 分离**:`ConsoleController` 不 import PySide6,`execute(line) -> str` 成功返回结果文本、失败抛出携带中文友好信息的 `ConsoleCommandError`。UI 层 `ConsolePanel.run_command` 捕获 `ConsoleCommandError` 与其他异常并写入对应颜色日志,不会把异常抛出到 Qt 事件循环导致崩溃。测试可直接用假上下文做无 Qt 单测,也可在 offscreen `QApplication` 下测真实窗口。
+- **命令表驱动**:`CommandSpec(name, aliases, usage, summary, handler)` 集中声明规范名、别名、用法示例与处理函数;`help`、`?` 与 Tab 补全(`command_names()` / `completions(prefix)`)全部由同一张表生成,新增命令只需加一条 `CommandSpec` 和对应 `_cmd_*` 方法,不会遗漏帮助或补全。
+- **Windows 路径分词**:POSIX 模式 `shlex.split` 会把未加引号路径中的 `\` 当转义符吞掉,且会把 `"D:\dir\"` 末尾反斜杠解析成转义引号。`parse_command_line` 先用状态机检查引号配对(忽略另一种引号内的字符、不把 `\` 当引号转义符),再用 `shlex.shlex(line, posix=False)` 配合 `whitespace_split=True`、`commenters=""`(文件名可含 `#`)分词并剥离成对的首尾引号,既拦截 token 中段混入的未闭合引号,又保留中文/空格路径与原始反斜杠。
+
+### 4.12 pixi 下载加速:保留 channels URL + `[mirrors]` 重定向
+
+- `pixi.lock` 中记录了包的完整 URL(`https://conda.anaconda.org/conda-forge/...`)。若把 `pixi.toml` 的 `channels` 改为镜像 URL,会使 lock 中 channel 来源失配并触发重新求解。
+- pixi 支持在 **`config.toml`**(而非 `pixi.toml`)中配置 `[mirrors]`,在下载与仓库元数据请求阶段把 `https://conda.anaconda.org/conda-forge` 重定向到镜像列表(清华 → 中科大 → 官方源回退),同时保持 manifest 的 `channels` 和 `pixi.lock` 内容完全不变。
+- 仓库提交模板 `config/pixi-mirror.toml`,本机复制为项目级 `.pixi/config.toml` 即生效(`.pixi/` 被 gitignore,不污染提交);已用 `pixi config list mirrors`、`pixi lock --dry-run`(`lock file would not change`)与 `pixi install --locked` 验证兼容。PyPI 加速继续由 `pixi.toml` 原有 `[pypi-options]` 提供。Git `origin` 保持官方 GitHub 地址不变。
+
 ## 5. 状态与生命周期
 
-- 应用生命周期:进程启动 → `main.py` 预加载 DLL → `MainWindow.__init__` 构建界面 → 事件循环。
+- 应用生命周期:进程启动 → `main.py` 预加载 DLL → `MainWindow.__init__` 构建左右分栏与控制台、`singleShot(0)` 设定 75:25 初始宽度 → `main()` 调用 `win.showFullScreen()` → 事件循环。
 - 会话状态:`_docs` 中的所有文档(音频 + 分析结果)仅在内存中,**不持久化**;关闭即丢弃(录音结果当前也无法导出,见 roadmap)。
 - 一次性音频资源:`sd.OutputStream` 每次播放新建、播完由等待线程关闭;录音流每次录音新建、停止即关闭。
 
